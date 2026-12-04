@@ -451,6 +451,11 @@ InferEngine::Input::to_model_input(
     input.diffusion_preview = diffusion_preview;
     input.diffusion_expert_budget = diffusion_expert_budget;
 
+    // gemma4_unified（S4/S5）：多模态新增字段透传到模型 Input（未提供时保持 nullopt）。
+    input.image_position_ids = to_device_vec(image_position_ids);
+    input.input_features = to_device_vec(input_features);
+    input.input_features_mask = to_device_vec(input_features_mask);
+
     auto &attn_metadata = forward_context.attn_metadata;
     attn_metadata = {
         input.past_sequence_lengths,
