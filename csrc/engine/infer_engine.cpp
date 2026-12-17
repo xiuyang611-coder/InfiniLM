@@ -451,7 +451,7 @@ InferEngine::Input::to_model_input(
     input.diffusion_preview = diffusion_preview;
     input.diffusion_expert_budget = diffusion_expert_budget;
 
-    // gemma4_unified (S4/S5): the new multimodal fields are passed through to
+    // gemma4_unified: the new multimodal fields are passed through to
     // the model Input (left as nullopt when not provided).
     input.image_position_ids = to_device_vec(image_position_ids);
     input.input_features = to_device_vec(input_features);
