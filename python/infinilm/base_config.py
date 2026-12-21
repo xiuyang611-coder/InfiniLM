@@ -510,7 +510,13 @@ class BaseConfig:
             return False
 
     def detect_device(self):
-        """Detect the local accelerator platform, falling back to CPU."""
+        """Detect the local accelerator platform, falling back to CPU.
+
+        Mars is intentionally not auto-probed: its vendor environment/tools
+        overlap with metax (shared ``ht-smi``), and the auto-probe order is a
+        documented contract for the existing platforms. Select it explicitly
+        with ``--device mars``.
+        """
         if self.backend in {"cpp", "infinilm", "python"}:
             # The native backend must not infer availability from a vendor CLI
             # or require an optional Torch provider to be installed.
@@ -519,7 +525,6 @@ class BaseConfig:
                 "cambricon",
                 "ascend",
                 "moore",
-                "mars",
                 "metax",
                 "hygon",
                 "iluvatar",
@@ -540,7 +545,6 @@ class BaseConfig:
                 return device_name
 
         env_checks = [
-            ("mars", ["HPCC_PATH"]),
             ("metax", ["MACA_PATH", "MACA_HOME", "MACA_ROOT"]),
             ("hygon", ["DTK_HOME", "DTK_PATH"]),
         ]
@@ -552,7 +556,6 @@ class BaseConfig:
             ("cambricon", ["cnmon"]),
             ("ascend", ["npu-smi"]),
             ("moore", ["mthreads-gmi"]),
-            ("mars", ["ht-smi"]),
             ("metax", ["mx-smi", "ht-smi"]),
             ("hygon", ["hy-smi"]),
             ("iluvatar", ["ixsmi"]),
