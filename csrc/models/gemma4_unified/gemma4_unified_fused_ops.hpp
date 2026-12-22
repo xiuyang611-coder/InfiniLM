@@ -82,23 +82,27 @@ inline bool gemma_fused_ops_enabled(infinilm::runtime::Runtime &runtime) {
 #elif defined(INFINI_OPS_HAS_GEMMA_QKV_POST) && defined(INFINI_OPS_HAS_GEMMA_SOFTMAX_GEMV) && defined(INFINI_OPS_HAS_GELUTANH_AND_MUL) && defined(INFINI_OPS_HAS_RMS_NORM_ADD_RMS_NORM) && defined(INFINI_OPS_HAS_RMS_NORM_ADD_SCALE_RMS_NORM)
     const auto device_type = runtime.device().type();
     if (device_type != infinilm::runtime::Device::Type::kMetax
-        && device_type != infinilm::runtime::Device::Type::kMars) {
+        && device_type != infinilm::runtime::Device::Type::kMars
+        && device_type != infinilm::runtime::Device::Type::kNvidia) {
         return false;
     }
     if (gemma_force_portable_requested()) {
         return false;
     }
-    static const bool metax_ok = !infini::ops::GemmaQkvPost::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
-                              && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
-                              && !infini::ops::GelutanhAndMul::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
-                              && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
-                              && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty();
-    static const bool mars_ok = !infini::ops::GemmaQkvPost::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
-                             && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
-                             && !infini::ops::GelutanhAndMul::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
-                             && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
-                             && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty();
-    return device_type == infinilm::runtime::Device::Type::kMetax ? metax_ok : mars_ok;
+    auto all_live = [](infinilm::runtime::Device::Type dev) {
+        return !infini::ops::GemmaQkvPost::active_implementation_indices(dev).empty()
+            && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(dev).empty()
+            && !infini::ops::GelutanhAndMul::active_implementation_indices(dev).empty()
+            && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(dev).empty()
+            && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(dev).empty();
+    };
+    static const bool metax_ok = all_live(infinilm::runtime::Device::Type::kMetax);
+    static const bool mars_ok = all_live(infinilm::runtime::Device::Type::kMars);
+    static const bool nvidia_ok = all_live(infinilm::runtime::Device::Type::kNvidia);
+    if (device_type == infinilm::runtime::Device::Type::kMetax) {
+        return metax_ok;
+    }
+    return device_type == infinilm::runtime::Device::Type::kMars ? mars_ok : nvidia_ok;
 #else
     (void)runtime;
     return false;

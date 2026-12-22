@@ -44,7 +44,8 @@ inline bool decode_graph_disabled_by_env() {
 
 inline bool decode_graph_device_supported(infinilm::runtime::Device::Type dev) {
     return dev == infinilm::runtime::Device::Type::kMars
-        || dev == infinilm::runtime::Device::Type::kMetax;
+        || dev == infinilm::runtime::Device::Type::kMetax
+        || dev == infinilm::runtime::Device::Type::kNvidia;
 }
 
 } // namespace infinilm::models::gemma4_unified

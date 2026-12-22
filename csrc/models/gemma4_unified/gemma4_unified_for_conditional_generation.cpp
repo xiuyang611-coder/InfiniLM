@@ -544,9 +544,22 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
             };
 
             if (!entry.warmed_up) {
+                // Pre-warm the exact peak pool footprint required when capture
+                // holds all 48 layers' intermediates alive simultaneously.
+                state.recording_keepalive = true;
                 ScopeGuard guard(&state);
                 auto out = forward_inner_(graph_in, forward_context);
                 runtime.syncStream();
+                // Also pre-allocate one extra copy of the returned output buffers
+                // so a live caller reference to warmup's return tensor cannot cause
+                // a pool miss during capture.
+                std::vector<Tensor> extra;
+                if (out.logits) {
+                    extra.push_back(Tensor::empty(runtime, out.logits->shape(), out.logits->dtype()));
+                }
+                if (out.hidden_states) {
+                    extra.push_back(Tensor::empty(runtime, out.hidden_states->shape(), out.hidden_states->dtype()));
+                }
                 entry.warmed_up = true;
                 expected_next_past_ = total;
                 return out;
@@ -567,7 +580,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
                     try {
                         captured = forward_inner_(graph_in, forward_context);
                     } catch (const std::exception &ex) {
-                        std::fprintf(stderr, "[gemma4_unified] decode graph capture body failed: %s\n", ex.what());
+                        std::fprintf(stderr, "[gemma4_unified] decode graph capture body failed (ring=%d slide_cap=%zu global_cap=%zu past=%zu): %s\n", slide_use_ring ? 1 : 0, slide_cap, global_cap, past, ex.what());
                         ok = false;
                     }
                     auto end_err = ::infini::rt::runtime::StreamEndCapture(st, &raw_graph);

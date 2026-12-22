@@ -119,6 +119,7 @@ target("infinilm_runtime")
 target_end()
 
 target("_infinilm")
+    add_defines("USE_INFINIRT_GRAPH")
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then
