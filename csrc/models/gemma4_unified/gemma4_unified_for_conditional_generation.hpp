@@ -1,6 +1,10 @@
 #pragma once
 
+#include <map>
 #include <memory>
+#include <optional>
+#include <tuple>
+#include <vector>
 
 #include "../../layers/linear/linear.hpp"
 #include "../../models/infinilm_model.hpp"
@@ -39,6 +43,8 @@ public:
         backends::AttentionBackend attention_backend,
         const layers::moe::EPConfig &ep_config);
 
+    ~Gemma4UnifiedForConditionalGeneration() override;
+
     Output forward(const Input &input,
                    global_state::ForwardContext &forward_context) const override;
 
@@ -72,6 +78,36 @@ protected:
     mutable infinilm::runtime::Tensor softcap_scale_;
     mutable infinilm::runtime::Tensor softcap_two_;
     mutable infinilm::runtime::Tensor softcap_minus_one_;
+
+    // Full-model decode graph state (guarded by USE_INFINIRT_GRAPH and
+    // GEMMA4_DISABLE_DECODE_GRAPH).
+    Output forward_inner_(const Input &input,
+                          global_state::ForwardContext &forward_context) const;
+    void destroy_decode_graphs_() const;
+    mutable size_t sliding_window_{1024};
+    mutable size_t max_cache_len_{0};
+    mutable std::vector<bool> layer_is_sliding_;
+    mutable std::vector<size_t> layer_kv_heads_;
+    mutable std::vector<size_t> layer_head_dim_;
+    mutable std::optional<size_t> expected_next_past_;
+    mutable bool ring_initialized_{false};
+    mutable bool graph_disabled_runtime_{false};
+    struct DecodeGraphEntry {
+        void *graph{nullptr};
+        void *exec{nullptr};
+        bool warmed_up{false};
+        infinilm::runtime::Tensor input_ids;
+        infinilm::runtime::Tensor positions;
+        infinilm::runtime::Tensor zero_scalar;
+        infinilm::runtime::Tensor slide_mask;
+        infinilm::runtime::Tensor global_mask;
+        infinilm::runtime::Tensor logits;
+        infinilm::runtime::Tensor hidden;
+        std::vector<infinilm::runtime::Tensor> keepalive;
+    };
+    using DecodeGraphKey = std::tuple<bool, size_t, size_t, size_t>;
+    mutable std::map<DecodeGraphKey, DecodeGraphEntry> decode_graphs_;
+    mutable std::vector<infinilm::runtime::Tensor> ring_kv_;
 };
 
 std::shared_ptr<infinilm::config::ModelConfig> create_gemma4_unified_model_config(

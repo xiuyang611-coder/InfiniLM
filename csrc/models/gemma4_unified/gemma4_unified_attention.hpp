@@ -110,6 +110,9 @@ public:
         if (qkv_proj_) {
             result.push_back(qkv_proj_);
         }
+        if (qk_proj_) {
+            result.push_back(qk_proj_);
+        }
         return result;
     }
 
@@ -154,10 +157,13 @@ protected:
         const infinilm::runtime::Tensor &positions,
         infinilm::global_state::ForwardContext &forward_context) const;
 
-    // Global layers: separate q/k projections (no v_proj,
-    // attention_k_eq_v).
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
-    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> k_proj_;
+    // Global layers: q/k fused into a single GEMM (no v_proj,
+    // attention_k_eq_v). Weights stay registered under q_proj.weight and
+    // k_proj.weight; participates in post-load processing via
+    // loading_children().
+    std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> qk_proj_;
+    size_t global_q_dim_{0};
+    size_t global_kv_dim_{0};
     // Sliding layers: q/k/v fused into a single GEMM. Weights are
     // registered under the three key groups q_proj.weight / k_proj.weight /
     // v_proj.weight; this object itself occupies no checkpoint prefix and

@@ -231,19 +231,18 @@ infinilm::runtime::Tensor Gemma4UnifiedModel::forward(
         // legal vocabulary token there and must decode normally (the guard is
         // a prefill input-contract check).
         if (input.input_ids.has_value() && input.input_ids.value()->numel() > 1) {
-            const auto image_runs = find_placeholder_runs(
-                runtime, input.input_ids.value(), image_token_id_,
-                "input_ids (image placeholder scan)");
-            if (!image_runs.empty()) {
-                throw std::invalid_argument(
-                    "gemma4_unified: input_ids contain image placeholders but pixel_values is missing");
-            }
-            const auto audio_runs = find_placeholder_runs(
-                runtime, input.input_ids.value(), audio_token_id_,
-                "input_ids (audio placeholder scan)");
-            if (!audio_runs.empty()) {
-                throw std::invalid_argument(
-                    "gemma4_unified: input_ids contain audio placeholders but input_features is missing");
+            const auto ids = read_int64_metadata(
+                runtime, input.input_ids.value(),
+                "input_ids (placeholder scan)");
+            for (const int64_t id : ids) {
+                if (id == image_token_id_) {
+                    throw std::invalid_argument(
+                        "gemma4_unified: input_ids contain image placeholders but pixel_values is missing");
+                }
+                if (id == audio_token_id_) {
+                    throw std::invalid_argument(
+                        "gemma4_unified: input_ids contain audio placeholders but input_features is missing");
+                }
             }
         }
         return language_model_->forward(input, forward_context);

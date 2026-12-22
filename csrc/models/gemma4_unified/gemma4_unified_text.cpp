@@ -20,6 +20,7 @@
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "../../models/models_registry.hpp"
 #include "../../parallel/topology.hpp"
+#include "gemma4_unified_decode_graph.hpp"
 #include "gemma4_unified_decoder_layer.hpp"
 #include "gemma4_unified_rope.hpp"
 
@@ -177,6 +178,7 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_scaled(
             "gemma4_unified text embedding requires embed_tokens (PP stage 0 / PP=1)");
     }
     auto embeds = embed_tokens_->forward(runtime, input_ids);
+    keep_for_graph(embeds);
     // x sqrt(hidden): the constant scale tensor is cached per shape.
     // Decode shapes are fixed, so Fill runs once; Fill(double) rounds to the
     // dtype exactly like HF embed_scale.to(dtype), and reusing the constant
@@ -188,11 +190,13 @@ infinilm::runtime::Tensor Gemma4TextModel::embed_scaled(
             runtime, infini::ops::Fill::DefaultConfig(runtime.device().type()),
             embed_scale_tensor_, embed_scale_, embed_scale_tensor_);
     }
+    keep_for_graph(embed_scale_tensor_);
     auto hidden = infinilm::runtime::Tensor::empty(runtime, embeds->shape(), embeds->dtype());
     infinilm::execution::submit<infini::ops::Mul>(
         runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()),
         embeds, embed_scale_tensor_, hidden);
     INFINILM_TRACE_OP(Mul, hidden);
+    keep_for_graph(hidden);
     return hidden;
 }
 

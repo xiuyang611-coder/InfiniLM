@@ -15,6 +15,7 @@
 #include "../../execution/submit.hpp"
 #include "../../layers/linear/linear.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_decode_graph.hpp"
 #include "gemma4_unified_fused_ops.hpp"
 
 namespace infinilm::models::gemma4_unified {
@@ -87,9 +88,11 @@ infinilm::runtime::Tensor Gemma4GeGLUMLP::forward(
     // multiply, bit-identical to the two-launch Gelu->Mul sequence, saving one
     // launch per layer.
     auto gate_up = gate_up_proj_->forward(runtime, input);
+    keep_for_graph(gate_up);
     auto act_shape = gate_up->shape();
     act_shape.back() /= 2;
     auto act = infinilm::runtime::Tensor::empty(runtime, act_shape, gate_up->dtype());
+    keep_for_graph(act);
 #if defined(INFINI_OPS_HAS_GELUTANH_AND_MUL)
     if (gemma_fused_ops_enabled(runtime)) {
         infinilm::execution::submit<infini::ops::GelutanhAndMul>(

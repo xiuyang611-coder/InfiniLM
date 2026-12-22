@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -23,6 +24,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "../../models/models_registry.hpp"
+#include "gemma4_unified_decode_graph.hpp"
 #include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_rope.hpp"
 
@@ -96,6 +98,66 @@ void zero_vision_block(Runtime &runtime, const Tensor &mask, size_t start, size_
     infinilm::execution::submit<infini::ops::Copy>(
         runtime, infini::ops::Copy::DefaultConfig(device_type), zeros, false, destination);
 }
+
+// Model-local fused Q+K projection for global layers (attention_k_eq_v, no
+// v_proj). Mirrors QKVParallelLinear/GateUpParallelLinear without touching
+// the public framework layer headers: checkpoint keys remain q_proj/k_proj
+// via register_fn, and process_weights_after_loading() rebuilds split views.
+class QKParallelLinear final : public infinilm::nn::ColumnParallelLinear {
+public:
+    QKParallelLinear(Runtime &runtime,
+                     size_t hidden_size,
+                     size_t q_dim,
+                     size_t kv_dim,
+                     size_t num_k_heads,
+                     std::function<void(const std::string &, infinilm::weights::Weight)> register_fn,
+                     std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+                     const DataType &dtype,
+                     const engine::distributed::RankInfo &rank_info)
+        : infinilm::nn::ColumnParallelLinear(
+              runtime, hidden_size, q_dim + kv_dim,
+              quantization ? quantization : std::make_shared<infinilm::quantization::NoneQuantization>(),
+              /*bias=*/false, dtype, rank_info.tp_rank, rank_info.tp_size),
+          register_fn_(std::move(register_fn)),
+          num_k_heads_(num_k_heads),
+          split_infos_{
+              {"q_proj", 0, q_dim, 0},
+              {"k_proj", q_dim, kv_dim, num_k_heads},
+          } {
+        auto params = this->split_params(split_infos_, tp_rank_, tp_size_, static_cast<int>(num_k_heads_));
+        for (auto &sp : params) {
+            register_fn_(sp.full_name, std::move(sp.param));
+        }
+    }
+
+    void process_weights_after_loading(Runtime &runtime, bool pre_transpose) override {
+        runtime.assertOwnerThread();
+        auto old_parameters = local_weights_;
+        auto old_bound = bound_params_;
+        auto old_quant = quantization_;
+        std::vector<infinilm::quantization::SplitParam> params;
+        try {
+            BaseLinear::process_weights_after_loading(runtime, pre_transpose);
+            if (register_fn_ && !split_infos_.empty()) {
+                params = this->split_params(split_infos_, tp_rank_, tp_size_, static_cast<int>(num_k_heads_));
+                for (auto &sp : params) {
+                    register_fn_(sp.full_name, std::move(sp.param));
+                }
+            }
+        } catch (...) {
+            const auto failure = std::current_exception();
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
+            std::rethrow_exception(failure);
+        }
+    }
+
+private:
+    std::function<void(const std::string &, infinilm::weights::Weight)> register_fn_;
+    size_t num_k_heads_{0};
+    std::vector<infinilm::quantization::SplitInfo> split_infos_;
+};
 
 } // namespace
 
@@ -210,16 +272,16 @@ Gemma4Attention::Gemma4Attention(
                 "q_proj", "k_proj", "v_proj", register_fn,
                 model_config->get_quantization_method(), /*bias=*/false, dtype, rank);
         } else {
-            // Global layers have no v_proj (attention_k_eq_v) and keep
-            // separate projections (only 8 layers, small fusion benefit).
-            q_proj_ = this->bind_child(
-                "q_proj",
-                std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                    runtime, hidden_size, q_dim, false, dtype, tp_rank, tp_size));
-            k_proj_ = this->bind_child(
-                "k_proj",
-                std::make_shared<infinilm::layers::linear::ColumnParallelLinear>(
-                    runtime, hidden_size, kv_dim, false, dtype, tp_rank, tp_size));
+            // Global layers have no v_proj (attention_k_eq_v); fuse q_proj and
+            // k_proj into one GEMM (same checkpoint keys via register_fn).
+            global_q_dim_ = q_dim;
+            global_kv_dim_ = kv_dim;
+            auto register_fn = [this](const std::string &name, infinilm::weights::Weight weight) {
+                this->bind_weight(name, std::move(weight));
+            };
+            qk_proj_ = std::make_shared<QKParallelLinear>(
+                runtime, hidden_size, q_dim, kv_dim, num_key_value_heads_,
+                register_fn, model_config->get_quantization_method(), dtype, rank);
         }
         o_proj_ = this->bind_child(
             "o_proj",
@@ -296,9 +358,12 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         q = std::get<0>(qkv_split); // [B, S, num_heads*head_dim]
         k = std::get<1>(qkv_split); // [B, S, kv*head_dim]
         v = std::get<2>(qkv_split); // [B, S, kv*head_dim]
+        keep_for_graph(q);
     } else {
-        q = q_proj_->forward(runtime, hidden); // [B, S, num_heads*head_dim]
-        k = k_proj_->forward(runtime, hidden); // [B, S, kv*head_dim]
+        auto qk = qk_proj_->forward(runtime, hidden);
+        keep_for_graph(qk);
+        q = qk->narrow({{2, 0, global_q_dim_}});
+        k = qk->narrow({{2, global_q_dim_, global_kv_dim_}});
         // attention_k_eq_v: v comes from the same k_proj output as k
         // (afterwards only the weight-free v_norm is applied; no rotation).
         v = k;
@@ -324,7 +389,9 @@ infinilm::runtime::Tensor Gemma4Attention::forward(
         auto fused_output = forward_static_decode_fused_(
             runtime, q, k, v, pos_for_rope, forward_context);
         if (fused_output) {
-            return o_proj_->forward(runtime, fused_output);
+            auto o = o_proj_->forward(runtime, fused_output);
+            keep_for_graph(o);
+            return o;
         }
     }
 #endif
@@ -788,11 +855,24 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     }
 
     const auto device_type = runtime.device().type();
-    auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0); // [1, kvH, L, Dk]
-    auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+    auto *graph_state = current_decode_graph();
+    const bool graph_active = (graph_state != nullptr && graph_state->active);
+    const bool use_ring = graph_active && is_sliding_ && graph_state->slide_use_ring;
+
+    auto active_kv_cache = kv_cache;
+    if (use_ring) {
+        if (layer_idx_ >= graph_state->ring_kv.size() || !graph_state->ring_kv[layer_idx_]) {
+            return infinilm::runtime::Tensor();
+        }
+        active_kv_cache = graph_state->ring_kv[layer_idx_];
+    }
+
+    auto k_cache_layer = active_kv_cache->narrow({{0, 0, 1}})->squeeze(0); // [1, kvH, L, Dk]
+    auto v_cache_layer = active_kv_cache->narrow({{0, 1, 1}})->squeeze(0);
     v_cache_layer = v_cache_layer->narrow({{3, 0, value_head_dim}});
     if (k_cache_layer->size(0) != 1 || k_cache_layer->size(1) != kv_heads
-        || k_cache_layer->size(3) != head_dim_q || total > k_cache_layer->size(2)
+        || k_cache_layer->size(3) != head_dim_q
+        || (!use_ring && total > k_cache_layer->size(2))
         || v_cache_layer->size(1) != kv_heads || v_cache_layer->size(3) != value_head_dim) {
         return infinilm::runtime::Tensor();
     }
@@ -806,8 +886,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     auto k2d = k->view({kv_heads, head_dim_q});  // [K, D]
     auto v2d = v->view({kv_heads, value_head_dim});
     auto q_out = Tensor::empty(runtime, {num_heads, head_dim_q}, q->dtype());
-    auto k_dst = k_cache_layer->narrow({{2, past, 1}}); // [1, K, 1, D]
-    auto v_dst = v_cache_layer->narrow({{2, past, 1}});
+    // In graph-capture mode pass the full [1, K, cap, D] cache tensor so the
+    // pointer stays static across steps; GemmaQkvPost indexes slot = pos % cap.
+    auto k_dst = graph_active ? k_cache_layer : k_cache_layer->narrow({{2, past, 1}});
+    auto v_dst = graph_active ? v_cache_layer : v_cache_layer->narrow({{2, past, 1}});
     Tensor cos_t;
     Tensor sin_t;
     if (is_sliding_) {
@@ -817,9 +899,10 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
         cos_t = global_rope_->cos_view();
         sin_t = global_rope_->sin_view();
     }
+    static const auto qkv_post_cfg = infini::ops::GemmaQkvPost::DefaultConfig(device_type);
     infinilm::execution::submit<infini::ops::GemmaQkvPost>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::GemmaQkvPost::DefaultConfig(device_type),
+        qkv_post_cfg,
         q2d, k2d, v2d, q_norm_->weight(), k_norm_->weight(),
         cos_t, sin_t, positions, k_dst, v_dst,
         static_cast<float>(rms_norm_eps_), q_out);
@@ -828,15 +911,28 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     // ---- below: isomorphic op by op to the attention core of
     // forward_static_decode_ ----
     size_t window_begin = 0;
-    if (is_sliding_) {
-        if (sliding_window_ == 0) {
-            throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
+    size_t kv_len = 0;
+    Tensor graph_mask;
+    if (graph_active) {
+        kv_len = is_sliding_ ? graph_state->slide_kv_cap : graph_state->global_kv_cap;
+        if (use_ring) {
+            // Sliding ring covers the exact W-token window with no padding.
+            kv_len = sliding_window_;
+        } else {
+            graph_mask = is_sliding_ ? graph_state->slide_kv_mask : graph_state->global_kv_mask;
         }
-        if (total > sliding_window_) {
-            window_begin = total - sliding_window_;
+        window_begin = 0;
+    } else {
+        if (is_sliding_) {
+            if (sliding_window_ == 0) {
+                throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
+            }
+            if (total > sliding_window_) {
+                window_begin = total - sliding_window_;
+            }
         }
+        kv_len = total - window_begin;
     }
-    const size_t kv_len = total - window_begin;
     const size_t ngroup = num_heads / kv_heads;
     auto Q = q_out->view({kv_heads, ngroup, head_dim_q});
     auto K_win = k_cache_layer->narrow({{2, window_begin, kv_len}})->view({kv_heads, kv_len, head_dim_q});
@@ -844,15 +940,32 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     auto K_transposed = K_win->permute({0, 2, 1}); // [kvH, D, kv_len]
 
     auto attn_weight = Tensor::empty(runtime, {kv_heads, ngroup, kv_len}, q->dtype());
-    const auto selected = infini::ops::Gemm::DefaultConfig(device_type);
-    infini::ops::GemmConfig gemm_config{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
-    gemm_config.set_implementation_index(selected.implementation_index());
+    static const infini::ops::GemmConfig gemm_config = [&] {
+        const auto selected = infini::ops::Gemm::DefaultConfig(device_type);
+        infini::ops::GemmConfig cfg{infini::ops::GemmConfig::Fp32Precision::DefaultFast};
+        cfg.set_implementation_index(selected.implementation_index());
+        return cfg;
+    }();
     infinilm::execution::submit<infini::ops::Gemm>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly, gemm_config,
         Q, K_transposed,
         std::optional<Tensor>{}, std::optional<float>{1.0F},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, attn_weight);
     INFINILM_TRACE_OP(Gemm, attn_weight);
+
+    auto scores_for_softmax = attn_weight;
+    if (graph_mask) {
+        auto masked = Tensor::empty(runtime, attn_weight->shape(), attn_weight->dtype());
+        static const auto add_cfg = infini::ops::Add::DefaultConfig(device_type);
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            add_cfg, attn_weight, graph_mask, masked);
+        INFINILM_TRACE_OP(Add, masked);
+        scores_for_softmax = masked;
+        if (graph_state->recording_keepalive) {
+            graph_state->keepalive.push_back(masked);
+        }
+    }
 
     // Softmax+GEMM2 fused (decode 2 launches
     // -> 1). Numerics align boundary by boundary with the replaced two-launch
@@ -861,6 +974,11 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
     // second GEMM). Falls back to the original two launches when geometry
     // preconditions fail.
     auto out = Tensor::empty(runtime, {kv_heads, ngroup, value_head_dim}, q->dtype());
+    if (graph_active && graph_state->recording_keepalive) {
+        graph_state->keepalive.push_back(q_out);
+        graph_state->keepalive.push_back(attn_weight);
+        graph_state->keepalive.push_back(out);
+    }
     const int64_t softmax_gemv_vec = is_sliding_ ? 1 : 2;
     const auto softmax_gemv_dtype = q->dtype();
     const bool softmax_gemv_ok = device_type != Device::Type::kCpu
@@ -871,20 +989,21 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_decode_fused_(
                               && kv_len >= 1
                               && kv_len <= infini::ops::GemmaSoftmaxGemv::kMaxKvLen;
     if (softmax_gemv_ok) {
+        static const auto softmax_gemv_cfg = infini::ops::GemmaSoftmaxGemv::DefaultConfig(device_type);
         infinilm::execution::submit<infini::ops::GemmaSoftmaxGemv>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::GemmaSoftmaxGemv::DefaultConfig(device_type),
-            attn_weight->view({num_heads, kv_len}), V_win, softmax_gemv_vec,
+            softmax_gemv_cfg,
+            scores_for_softmax->view({num_heads, kv_len}), V_win, softmax_gemv_vec,
             out->view({num_heads, value_head_dim}));
         INFINILM_TRACE_OP(GemmaSoftmaxGemv, out);
     } else {
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Softmax::DefaultConfig(device_type), attn_weight,
-            int64_t{-1}, std::optional<infini::ops::DataType>{}, attn_weight);
+            infini::ops::Softmax::DefaultConfig(device_type), scores_for_softmax,
+            int64_t{-1}, std::optional<infini::ops::DataType>{}, scores_for_softmax);
         infinilm::execution::submit<infini::ops::Gemm>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            gemm_config, attn_weight, V_win, std::optional<Tensor>{},
+            gemm_config, scores_for_softmax, V_win, std::optional<Tensor>{},
             std::optional<float>{1.0F}, std::optional<float>{0.0F},
             std::optional<int>{}, std::optional<int>{}, out);
         INFINILM_TRACE_OP(Gemm, out);

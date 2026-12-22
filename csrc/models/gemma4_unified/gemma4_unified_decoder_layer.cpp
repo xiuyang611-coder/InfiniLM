@@ -20,6 +20,7 @@
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../models/models_registry.hpp"
 #include "gemma4_unified_attention.hpp"
+#include "gemma4_unified_decode_graph.hpp"
 #include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_mlp.hpp"
 #include "gemma4_unified_rope.hpp"
@@ -167,6 +168,9 @@ Gemma4DecoderLayer::run_core(infinilm::runtime::Runtime &runtime,
     }
 
     auto mlp_out = mlp_->forward(runtime, fused_norm);
+    keep_for_graph(fused_sum);
+    keep_for_graph(fused_norm);
+    keep_for_graph(mlp_out);
     return {fused_sum, mlp_out};
 }
 
@@ -228,6 +232,8 @@ Gemma4DecoderLayer::forward_tail_from_core(
             static_cast<float>(post_feedforward_layernorm_->eps()), next_normed);
         INFINILM_TRACE_OP(RMSNorm, next_normed);
     }
+    keep_for_graph(scaled);
+    keep_for_graph(next_normed);
     return {scaled, next_normed};
 }
 
@@ -239,6 +245,7 @@ Gemma4DecoderLayer::forward_first(
     infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     auto normed = input_layernorm_->forward(runtime, hidden_states);
+    keep_for_graph(normed);
     return forward_tail_from_core(runtime, positions, normed, hidden_states,
                                   next_input_norm_weight, forward_context);
 }

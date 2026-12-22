@@ -88,11 +88,17 @@ inline bool gemma_fused_ops_enabled(infinilm::runtime::Runtime &runtime) {
     if (gemma_force_portable_requested()) {
         return false;
     }
-    return !infini::ops::GemmaQkvPost::active_implementation_indices(device_type).empty()
-        && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(device_type).empty()
-        && !infini::ops::GelutanhAndMul::active_implementation_indices(device_type).empty()
-        && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(device_type).empty()
-        && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(device_type).empty();
+    static const bool metax_ok = !infini::ops::GemmaQkvPost::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
+                              && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
+                              && !infini::ops::GelutanhAndMul::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
+                              && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty()
+                              && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMetax).empty();
+    static const bool mars_ok = !infini::ops::GemmaQkvPost::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
+                             && !infini::ops::GemmaSoftmaxGemv::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
+                             && !infini::ops::GelutanhAndMul::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
+                             && !infini::ops::RmsNormAddRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty()
+                             && !infini::ops::RmsNormAddScaleRmsNorm::active_implementation_indices(infinilm::runtime::Device::Type::kMars).empty();
+    return device_type == infinilm::runtime::Device::Type::kMetax ? metax_ok : mars_ok;
 #else
     (void)runtime;
     return false;

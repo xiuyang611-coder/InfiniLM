@@ -20,15 +20,24 @@
  */
 #include "gemma4_unified_for_conditional_generation.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "runtime/custom_types.h"
 #include "runtime/device.hpp"
 #include "runtime/runtime.hpp"
+#include "runtime/utils.hpp"
+#ifdef USE_INFINIRT_GRAPH
+#include <infini/rt.h>
+#include <infini/rt/device_guard.h>
+#endif
 
 #include <base/add.h>
 #include <base/fill.h>
@@ -40,6 +49,7 @@
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../../parallel/topology.hpp"
+#include "gemma4_unified_decode_graph.hpp"
 #include "gemma4_unified_fused_ops.hpp"
 #include "gemma4_unified_model.hpp"
 
@@ -87,6 +97,79 @@ LayerGeometry layer_geometry(const infinilm::config::ModelConfig &text_config,
     return {text_config.get_or<size_t>("global_head_dim", head_dim),
             text_config.get_or<size_t>("num_global_key_value_heads",
                                        text_config.get<size_t>("num_key_value_heads"))};
+}
+
+size_t round_up_cap(size_t value, size_t align, size_t limit) {
+    const size_t rounded = ((value + align - 1) / align) * align;
+    return rounded < limit ? rounded : limit;
+}
+
+size_t dtype_elem_size(infinilm::runtime::DataType dtype) {
+    if (dtype == infinilm::runtime::DataType::kFloat32) {
+        return sizeof(float);
+    }
+    if (dtype == infinilm::runtime::DataType::kBFloat16) {
+        return sizeof(bf16_t);
+    }
+    if (dtype == infinilm::runtime::DataType::kFloat16) {
+        return sizeof(fp16_t);
+    }
+    throw std::runtime_error("gemma4_unified decode graph: unsupported dtype");
+}
+
+void write_mask_host_to_device(Runtime &runtime,
+                               Tensor mask,
+                               size_t cap,
+                               size_t valid_len) {
+    const auto dtype = mask->dtype();
+    const auto cpu = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    if (dtype == infinilm::runtime::DataType::kBFloat16) {
+        std::vector<bf16_t> buf(cap, ::utils::cast<bf16_t, float>(neg_inf));
+        const bf16_t z = ::utils::cast<bf16_t, float>(0.0f);
+        for (size_t i = 0; i < valid_len && i < cap; ++i) {
+            buf[i] = z;
+        }
+        auto host = Tensor::from_blob(buf.data(), {1, cap}, dtype, cpu);
+        mask->copy_from(runtime, host);
+    } else if (dtype == infinilm::runtime::DataType::kFloat16) {
+        std::vector<fp16_t> buf(cap, ::utils::cast<fp16_t, float>(neg_inf));
+        const fp16_t z = ::utils::cast<fp16_t, float>(0.0f);
+        for (size_t i = 0; i < valid_len && i < cap; ++i) {
+            buf[i] = z;
+        }
+        auto host = Tensor::from_blob(buf.data(), {1, cap}, dtype, cpu);
+        mask->copy_from(runtime, host);
+    } else if (dtype == infinilm::runtime::DataType::kFloat32) {
+        std::vector<float> buf(cap, neg_inf);
+        for (size_t i = 0; i < valid_len && i < cap; ++i) {
+            buf[i] = 0.0f;
+        }
+        auto host = Tensor::from_blob(buf.data(), {1, cap}, dtype, cpu);
+        mask->copy_from(runtime, host);
+    } else {
+        throw std::runtime_error("gemma4_unified decode graph: unsupported mask dtype");
+    }
+    runtime.syncStream();
+}
+
+Tensor make_zero_scalar(Runtime &runtime, infinilm::runtime::DataType dtype) {
+    auto t = Tensor::empty(runtime, {1}, dtype);
+    const auto cpu = infinilm::runtime::Device(infinilm::runtime::Device::Type::kCpu, 0);
+    if (dtype == infinilm::runtime::DataType::kBFloat16) {
+        bf16_t z = ::utils::cast<bf16_t, float>(0.0f);
+        t->copy_from(runtime, Tensor::from_blob(&z, {1}, dtype, cpu));
+    } else if (dtype == infinilm::runtime::DataType::kFloat16) {
+        fp16_t z = ::utils::cast<fp16_t, float>(0.0f);
+        t->copy_from(runtime, Tensor::from_blob(&z, {1}, dtype, cpu));
+    } else if (dtype == infinilm::runtime::DataType::kFloat32) {
+        float z = 0.0f;
+        t->copy_from(runtime, Tensor::from_blob(&z, {1}, dtype, cpu));
+    } else {
+        throw std::runtime_error("gemma4_unified decode graph: unsupported scalar dtype");
+    }
+    runtime.syncStream();
+    return t;
 }
 
 } // namespace
@@ -256,6 +339,24 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
             std::make_shared<infinilm::layers::linear::ReplicatedLinear>(
                 runtime, hidden_size, vocab_size, false, dtype));
 
+        sliding_window_ = text.contains("sliding_window") && !text["sliding_window"].is_null()
+                            ? text["sliding_window"].get<size_t>()
+                            : 1024;
+        {
+            auto text_cfg = std::make_shared<infinilm::config::ModelConfig>(text);
+            const auto &ltypes = text.at("layer_types");
+            layer_is_sliding_.clear();
+            layer_kv_heads_.clear();
+            layer_head_dim_.clear();
+            for (const auto &lt : ltypes) {
+                const std::string s = lt.get<std::string>();
+                const auto geom = layer_geometry(*text_cfg, s);
+                layer_is_sliding_.push_back(s == "sliding_attention");
+                layer_kv_heads_.push_back(geom.num_kv_heads);
+                layer_head_dim_.push_back(geom.head_dim);
+            }
+        }
+
         // int32 shift constant (-1) for the packed-prefill last-token
         // gather, the same approach as TextCausalLM.
         int32_t shift_value = -1;
@@ -276,6 +377,27 @@ Gemma4UnifiedForConditionalGeneration::Gemma4UnifiedForConditionalGeneration(
     }
 }
 
+Gemma4UnifiedForConditionalGeneration::~Gemma4UnifiedForConditionalGeneration() {
+    destroy_decode_graphs_();
+}
+
+void Gemma4UnifiedForConditionalGeneration::destroy_decode_graphs_() const {
+#ifdef USE_INFINIRT_GRAPH
+    for (auto &kv : decode_graphs_) {
+        auto &e = kv.second;
+        if (e.exec != nullptr) {
+            (void)::infini::rt::runtime::GraphExecDestroy(e.exec);
+            e.exec = nullptr;
+        }
+        if (e.graph != nullptr) {
+            (void)::infini::rt::runtime::GraphDestroy(e.graph);
+            e.graph = nullptr;
+        }
+    }
+#endif
+    decode_graphs_.clear();
+}
+
 InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     const Input &input,
     global_state::ForwardContext &forward_context) const {
@@ -283,6 +405,224 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     if (!model_ || !lm_head_) {
         throw std::logic_error("gemma4_unified forward requires a constructed model");
     }
+
+#ifdef USE_INFINIRT_GRAPH
+    const bool has_media = (input.pixel_values.has_value() && !input.pixel_values->empty())
+                        || (input.input_features.has_value() && !input.input_features->empty());
+    const auto &attn_meta = forward_context.attn_metadata;
+    const bool can_graph = !graph_disabled_runtime_
+                        && !decode_graph_disabled_by_env()
+                        && decode_graph_device_supported(runtime.device().type())
+                        && !runtime.isGraphRecording()
+                        && !has_media
+                        && softcap_ > 0.0
+                        && input.input_ids.has_value() && input.input_ids.value()->numel() == 1
+                        && input.position_ids.has_value() && input.position_ids.value()->numel() == 1
+                        && attn_meta.first_past_sequence_length.has_value()
+                        && attn_meta.first_total_sequence_length.has_value()
+                        && (!attn_meta.static_decode_host.has_value()
+                            || (attn_meta.static_decode_host->identity_rows
+                                && attn_meta.static_decode_host->uniform_lengths))
+                        && max_cache_len_ > 0
+                        && !layer_is_sliding_.empty()
+                        && forward_context.kv_cache_vec.size() == layer_is_sliding_.size()
+                        && gemma_fused_ops_enabled(runtime)
+                        && gemma_tanh_enabled(runtime);
+    if (can_graph) {
+        const size_t past = *attn_meta.first_past_sequence_length;
+        const size_t total = *attn_meta.first_total_sequence_length;
+        const size_t max_len = std::min(
+            max_cache_len_,
+            static_cast<size_t>(infini::ops::GemmaSoftmaxGemv::kMaxKvLen));
+        if (total == past + 1 && total <= max_len && total <= forward_context.kv_cache_vec[0]->size(3)) {
+            const bool slide_use_ring = (sliding_window_ > 0 && past >= sliding_window_);
+            const size_t slide_cap = slide_use_ring ? sliding_window_ : round_up_cap(total + 128, 256, max_len);
+            const size_t global_cap = round_up_cap(total + 128, 256, max_len);
+            const DecodeGraphKey key{slide_use_ring, slide_cap, global_cap, max_cache_len_};
+            auto &entry = decode_graphs_[key];
+            const auto model_dtype = model_config_->get_dtype();
+            const size_t elem_sz = dtype_elem_size(model_dtype);
+            const bool seq_continuous = expected_next_past_.has_value() && (*expected_next_past_ == past);
+
+            // Lazily allocate persistent ring buffers for sliding layers.
+            if (slide_use_ring && ring_kv_.empty()) {
+                ring_kv_.resize(layer_is_sliding_.size());
+                const auto kv_dtype = forward_context.kv_cache_vec[0]->dtype();
+                for (size_t i = 0; i < layer_is_sliding_.size(); ++i) {
+                    if (layer_is_sliding_[i]) {
+                        ring_kv_[i] = Tensor::empty(
+                            runtime, {2, 1, layer_kv_heads_[i], sliding_window_, layer_head_dim_[i]}, kv_dtype);
+                    }
+                }
+            }
+
+            // Lazily allocate entry static IO & masks.
+            if (!entry.input_ids) {
+                const auto in_ids = input.input_ids.value();
+                const auto in_pos = input.position_ids.value();
+                entry.input_ids = Tensor::empty(runtime, in_ids->shape(), in_ids->dtype());
+                entry.positions = Tensor::empty(runtime, in_pos->shape(), in_pos->dtype());
+                entry.zero_scalar = make_zero_scalar(runtime, model_dtype);
+                if (!slide_use_ring) {
+                    entry.slide_mask = Tensor::empty(runtime, {1, slide_cap}, model_dtype);
+                }
+                entry.global_mask = Tensor::empty(runtime, {1, global_cap}, model_dtype);
+            }
+
+            // Sync sliding ring buffer once when entering graph decode or after a jump/prefill.
+            // Map each global position p in [win_start, past) to exact slot (p % sliding_window_)
+            // so subsequent GemmaQkvPost writes to (pos % sliding_window_) overwrite the oldest row.
+            if (slide_use_ring && (!ring_initialized_ || !seq_continuous)) {
+                const size_t win_start = past - sliding_window_;
+                const size_t split = win_start % sliding_window_;
+                const size_t tail_len = sliding_window_ - split;
+                const auto device_type = runtime.device().type();
+                static const auto copy_cfg = infini::ops::Copy::DefaultConfig(device_type);
+                for (size_t i = 0; i < layer_is_sliding_.size(); ++i) {
+                    if (!layer_is_sliding_[i]) {
+                        continue;
+                    }
+                    auto src1 = forward_context.kv_cache_vec[i]->narrow({{3, win_start, tail_len}});
+                    auto dst1 = ring_kv_[i]->narrow({{3, split, tail_len}});
+                    infinilm::execution::submit<infini::ops::Copy>(
+                        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        copy_cfg, src1, false, dst1);
+                    if (split > 0) {
+                        auto src2 = forward_context.kv_cache_vec[i]->narrow({{3, win_start + tail_len, split}});
+                        auto dst2 = ring_kv_[i]->narrow({{3, 0, split}});
+                        infinilm::execution::submit<infini::ops::Copy>(
+                            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                            copy_cfg, src2, false, dst2);
+                    }
+                }
+                ring_initialized_ = true;
+            }
+
+            // Refresh masks on first entry or non-contiguous jump; otherwise unmask just `past`.
+            if (!entry.warmed_up || !seq_continuous) {
+                if (entry.slide_mask) {
+                    write_mask_host_to_device(runtime, entry.slide_mask, slide_cap, total);
+                }
+                write_mask_host_to_device(runtime, entry.global_mask, global_cap, total);
+            } else {
+                if (entry.slide_mask && past < slide_cap) {
+                    runtime.memcpyD2D(
+                        const_cast<std::byte *>(entry.slide_mask->data()) + past * elem_sz,
+                        entry.zero_scalar->data(), elem_sz, /*async=*/true);
+                }
+                if (past < global_cap) {
+                    runtime.memcpyD2D(
+                        const_cast<std::byte *>(entry.global_mask->data()) + past * elem_sz,
+                        entry.zero_scalar->data(), elem_sz, /*async=*/true);
+                }
+            }
+
+            // Copy current token id and position into static GPU buffers.
+            entry.input_ids->copy_from(runtime, input.input_ids.value());
+            entry.positions->copy_from(runtime, input.position_ids.value());
+
+            Input graph_in = input;
+            graph_in.input_ids = entry.input_ids;
+            graph_in.position_ids = entry.positions;
+
+            ActiveDecodeGraphState state;
+            state.active = true;
+            state.recording_keepalive = false;
+            state.slide_use_ring = slide_use_ring;
+            state.slide_kv_cap = slide_cap;
+            state.global_kv_cap = global_cap;
+            state.slide_kv_mask = entry.slide_mask;
+            state.global_kv_mask = entry.global_mask;
+            state.ring_kv = ring_kv_;
+
+            struct ScopeGuard {
+                ActiveDecodeGraphState *prev;
+                explicit ScopeGuard(ActiveDecodeGraphState *cur) : prev(current_decode_graph()) {
+                    current_decode_graph() = cur;
+                }
+                ~ScopeGuard() { current_decode_graph() = prev; }
+            };
+
+            if (!entry.warmed_up) {
+                ScopeGuard guard(&state);
+                auto out = forward_inner_(graph_in, forward_context);
+                runtime.syncStream();
+                entry.warmed_up = true;
+                expected_next_past_ = total;
+                return out;
+            }
+
+            if (entry.exec == nullptr) {
+                state.recording_keepalive = true;
+                ScopeGuard guard(&state);
+                infini::rt::DeviceGuard dev_guard{runtime.device().type(), runtime.device().index(), true};
+                auto st = runtime.stream();
+                void *raw_graph = nullptr;
+                void *raw_exec = nullptr;
+                auto err = ::infini::rt::runtime::StreamBeginCapture(
+                    st, ::infini::rt::runtime::StreamCaptureMode::kStreamCaptureModeRelaxed);
+                if (err == ::infini::rt::runtime::kSuccess) {
+                    Output captured;
+                    bool ok = true;
+                    try {
+                        captured = forward_inner_(graph_in, forward_context);
+                    } catch (const std::exception &ex) {
+                        std::fprintf(stderr, "[gemma4_unified] decode graph capture body failed: %s\n", ex.what());
+                        ok = false;
+                    }
+                    auto end_err = ::infini::rt::runtime::StreamEndCapture(st, &raw_graph);
+                    if (ok && end_err == ::infini::rt::runtime::kSuccess && raw_graph != nullptr) {
+                        auto inst_err = ::infini::rt::runtime::GraphInstantiate(&raw_exec, raw_graph);
+                        if (inst_err == ::infini::rt::runtime::kSuccess && raw_exec != nullptr) {
+                            entry.graph = raw_graph;
+                            entry.exec = raw_exec;
+                            entry.logits = captured.logits;
+                            entry.hidden = captured.hidden_states;
+                            entry.keepalive = std::move(state.keepalive);
+                            std::fprintf(stderr,
+                                         "[gemma4_unified] decode graph captured (ring=%d slide_cap=%zu global_cap=%zu)\n",
+                                         slide_use_ring ? 1 : 0, slide_cap, global_cap);
+                        } else {
+                            std::fprintf(stderr, "[gemma4_unified] decode graph instantiate failed: %d\n", static_cast<int>(inst_err));
+                            (void)::infini::rt::runtime::GraphDestroy(raw_graph);
+                            graph_disabled_runtime_ = true;
+                        }
+                    } else {
+                        std::fprintf(stderr, "[gemma4_unified] decode graph end capture failed: %d\n", static_cast<int>(end_err));
+                        if (raw_graph != nullptr) {
+                            (void)::infini::rt::runtime::GraphDestroy(raw_graph);
+                        }
+                        graph_disabled_runtime_ = true;
+                    }
+                } else {
+                    std::fprintf(stderr, "[gemma4_unified] decode graph begin capture failed: %d\n", static_cast<int>(err));
+                    graph_disabled_runtime_ = true;
+                }
+            }
+
+            if (entry.exec != nullptr) {
+                infini::rt::DeviceGuard dev_guard{runtime.device().type(), runtime.device().index(), true};
+                auto err = ::infini::rt::runtime::GraphLaunch(entry.exec, runtime.stream());
+                if (err == ::infini::rt::runtime::kSuccess) {
+                    expected_next_past_ = total;
+                    return {entry.logits, entry.hidden};
+                }
+                std::fprintf(stderr, "[gemma4_unified] decode graph launch failed: %d\n", static_cast<int>(err));
+                graph_disabled_runtime_ = true;
+            }
+        }
+    }
+#endif
+
+    expected_next_past_.reset();
+    ring_initialized_ = false;
+    return forward_inner_(input, forward_context);
+}
+
+InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward_inner_(
+    const Input &input,
+    global_state::ForwardContext &forward_context) const {
+    auto &runtime = forward_context.require_runtime();
     auto hidden_states = model_->forward(input, forward_context);
 
     // Packed-prefill last-token gather (same as TextCausalLM; the decode step
@@ -314,6 +654,7 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     }
 
     auto logits = lm_head_->forward(runtime, lm_head_input);
+    keep_for_graph(logits);
 
     if (softcap_ <= 0.0) {
         // HF final_logit_softcapping=None: no softcap (used for the monotone
@@ -364,14 +705,19 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
                 runtime, fill_config, softcap_minus_one_, -1.0, softcap_minus_one_);
         }
     }
+    keep_for_graph(softcap_scale_inv_);
+    keep_for_graph(softcap_scale_);
     auto scaled = Tensor::empty(runtime, logits->shape(), logits->dtype());
+    keep_for_graph(scaled);
     infinilm::execution::submit<infini::ops::Mul>(runtime, mul_config, logits, softcap_scale_inv_, scaled);
     INFINILM_TRACE_OP(Mul, scaled);
 
     auto capped = Tensor::empty(runtime, logits->shape(), logits->dtype());
+    keep_for_graph(capped);
 #if defined(INFINI_OPS_HAS_TANH)
     if (gemma_tanh_enabled(runtime)) {
         auto tanh_out = Tensor::empty(runtime, scaled->shape(), scaled->dtype());
+        keep_for_graph(tanh_out);
         infinilm::execution::submit<infini::ops::Tanh>(
             runtime, infini::ops::Tanh::DefaultConfig(device_type), scaled, tanh_out);
         INFINILM_TRACE_OP(Tanh, tanh_out);
@@ -442,6 +788,11 @@ void Gemma4UnifiedForConditionalGeneration::reset_cache(
         throw std::invalid_argument(
             "gemma4_unified requires a StaticKVCacheConfig for the STATIC backend");
     }
+    max_cache_len_ = static_config->max_cache_len();
+    destroy_decode_graphs_();
+    expected_next_past_.reset();
+    ring_initialized_ = false;
+    ring_kv_.clear();
     // With more than one cache row the framework AttentionLayer fallback
     // decodes several rows at once and the sliding-window truncation cannot
     // be expressed there; sliding layers would silently attend the full
