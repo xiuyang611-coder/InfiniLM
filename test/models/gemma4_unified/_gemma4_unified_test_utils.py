@@ -8,8 +8,8 @@ requirements do not ask for uploaded weights):
   GEMMA4_UNIFIED_MODEL_DIR          model directory (config.json +
                                     *.safetensors). When unset or missing the
                                     tests call pytest.skip.
-  GEMMA4_UNIFIED_TEST_DEVICE        device type, default "metax" (C550/C500);
-                                    CUDA machines may set "cuda".
+  GEMMA4_UNIFIED_TEST_DEVICE        device type, default "metax" (e.g. C550);
+                                    CUDA machines may set "cuda", Mars "mars".
   GEMMA4_UNIFIED_TEST_DTYPE         weight dtype, default "bfloat16".
   GEMMA4_UNIFIED_TEST_MAX_CACHE_LEN static KV-cache max length, default 4096.
 
