@@ -431,9 +431,13 @@ InfinilmModel::Output Gemma4UnifiedForConditionalGeneration::forward(
     if (can_graph) {
         const size_t past = *attn_meta.first_past_sequence_length;
         const size_t total = *attn_meta.first_total_sequence_length;
+#if defined(INFINI_OPS_HAS_GEMMA_SOFTMAX_GEMV)
         const size_t max_len = std::min(
             max_cache_len_,
             static_cast<size_t>(infini::ops::GemmaSoftmaxGemv::kMaxKvLen));
+#else
+        const size_t max_len = max_cache_len_;
+#endif
         if (total == past + 1 && total <= max_len && total <= forward_context.kv_cache_vec[0]->size(3)) {
             const bool slide_use_ring = (sliding_window_ > 0 && past >= sliding_window_);
             const size_t slide_cap = slide_use_ring ? sliding_window_ : round_up_cap(total + 128, 256, max_len);
