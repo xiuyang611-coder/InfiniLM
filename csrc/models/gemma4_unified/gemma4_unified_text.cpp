@@ -3,6 +3,7 @@
 #include <cmath>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -230,6 +231,19 @@ infinilm::runtime::Tensor Gemma4TextModel::forward_embeds(
     auto hidden = inputs_embeds;
     if (layers_.empty()) {
         return norm_->forward(runtime, hidden);
+    }
+    ActivePrefillState prefill_state;
+    struct PrefillScopeGuard {
+        ActivePrefillState *prev;
+        explicit PrefillScopeGuard(ActivePrefillState *cur) : prev(current_prefill_state()) {
+            current_prefill_state() = cur;
+        }
+        ~PrefillScopeGuard() { current_prefill_state() = prev; }
+    };
+    const bool use_prefill_state = (hidden->ndim() == 3 && hidden->size(1) > 1);
+    std::optional<PrefillScopeGuard> prefill_guard;
+    if (use_prefill_state) {
+        prefill_guard.emplace(&prefill_state);
     }
     const auto first_next_weight = layers_.size() > 1 ? layers_[1]->input_norm_weight() : norm_->weight();
     auto chained = layers_.front()->forward_first(

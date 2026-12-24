@@ -527,10 +527,109 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
 
     // Attention computation: isomorphic op by op to the framework
     // StaticAttentionImpl generic path.
-    const size_t ngroup = num_heads / kv_heads;
-    auto Q = q_4d->permute({0, 2, 1, 3})->contiguous(runtime)->view({kv_heads, ngroup * seq_len, head_dim_q});
+    const auto &visual_ranges = forward_context.mm_metadata.visual_token_ranges;
+    const bool has_visual_ranges = visual_ranges.has_value() && !visual_ranges->empty();
+    if (has_visual_ranges) {
+        if (past != 0) {
+            throw std::invalid_argument(
+                "gemma4_unified vision prefill requires an empty KV cache (past == 0)");
+        }
+        if (visual_ranges->size() % 2 != 0) {
+            throw std::invalid_argument(
+                "gemma4_unified visual_token_ranges must be [start, end) pairs");
+        }
+        for (size_t i = 0; i + 1 < visual_ranges->size(); i += 2) {
+            const size_t start = (*visual_ranges)[i];
+            const size_t end = (*visual_ranges)[i + 1];
+            if (end < start || end > seq_len) {
+                throw std::invalid_argument(
+                    "gemma4_unified visual_token_ranges lie outside the query sequence");
+            }
+        }
+    }
+
     auto k_total = k_cache_layer->narrow({{2, 0, total}}); // [1, kvH, total, D]
     auto v_total = v_cache_layer->narrow({{2, 0, total}});
+
+    // Additive mask builder: reused across all sliding/global layers inside the
+    // same forward_embeds() scope (builds at most 1 sliding + 1 global mask per
+    // prefill instead of 48 identical masks).
+    auto build_mask = [&](bool sliding) {
+        auto m = Tensor::empty(runtime, {seq_len, total}, q_4d->dtype());
+        infinilm::execution::submit<infini::ops::Fill>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Fill::DefaultConfig(device_type), m,
+            -std::numeric_limits<double>::infinity(), m);
+        infinilm::execution::submit<infini::ops::Triu>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Triu::DefaultConfig(device_type), m,
+            static_cast<int64_t>(total) - static_cast<int64_t>(seq_len) + 1, m);
+        if (sliding) {
+            if (sliding_window_ == 0) {
+                throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
+            }
+            // HF sliding_window_overlay: visible iff kv_idx > q_idx -
+            // sliding_window. Mask the positions with j - i <= past - window
+            // (Tril keeps j - i <= d).
+            auto lower = Tensor::empty(runtime, {seq_len, total}, q_4d->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Fill::DefaultConfig(device_type), lower,
+                -std::numeric_limits<double>::infinity(), lower);
+            infinilm::execution::submit<infini::ops::Tril>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Tril::DefaultConfig(device_type), lower,
+                static_cast<int64_t>(past) - static_cast<int64_t>(sliding_window_), lower);
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Add::DefaultConfig(device_type), m, lower, m);
+        }
+        if (has_visual_ranges) {
+            // Vision-block bidirectional mask (the HF blockwise_overlay
+            // equivalent): zero the whole block (bidirectional visibility); it
+            // overrides the sliding window.
+            for (size_t i = 0; i + 1 < visual_ranges->size(); i += 2) {
+                const size_t start = (*visual_ranges)[i];
+                const size_t end = (*visual_ranges)[i + 1];
+                zero_vision_block(runtime, m, start, end - start);
+            }
+        }
+        return m;
+    };
+
+    Tensor mask;
+    auto *ps = current_prefill_state();
+    if (is_sliding_) {
+        if (ps != nullptr && ps->slide_mask && ps->slide_mask_seq == seq_len
+            && ps->slide_mask_total == total && ps->slide_mask_past == past
+            && ps->slide_mask->dtype() == q_4d->dtype()) {
+            mask = ps->slide_mask;
+        } else {
+            mask = build_mask(true);
+            if (ps != nullptr) {
+                ps->slide_mask = mask;
+                ps->slide_mask_seq = seq_len;
+                ps->slide_mask_total = total;
+                ps->slide_mask_past = past;
+            }
+        }
+    } else {
+        if (ps != nullptr && ps->global_mask && ps->global_mask_seq == seq_len
+            && ps->global_mask_total == total
+            && ps->global_mask->dtype() == q_4d->dtype()) {
+            mask = ps->global_mask;
+        } else {
+            mask = build_mask(false);
+            if (ps != nullptr) {
+                ps->global_mask = mask;
+                ps->global_mask_seq = seq_len;
+                ps->global_mask_total = total;
+            }
+        }
+    }
+
+    const size_t ngroup = num_heads / kv_heads;
+    auto Q = q_4d->permute({0, 2, 1, 3})->contiguous(runtime)->view({kv_heads, ngroup * seq_len, head_dim_q});
     auto K = k_total->view({kv_heads, total, head_dim_q});
     auto V = v_total->view({kv_heads, total, value_head_dim});
     auto K_transposed = K->permute({0, 2, 1}); // [kvH, D, total]
@@ -556,62 +655,6 @@ infinilm::runtime::Tensor Gemma4Attention::forward_static_prefill_(
     // which is why a block-local test did not catch it). Causality/window
     // visibility is fully decided by the -inf additive mask below; no
     // pre-zeroing is needed.
-
-    // Additive mask: Fill(-inf) -> Triu(causal) [-> Tril(left window)] ->
-    // zero vision blocks -> add to scores.
-    auto mask = Tensor::empty(runtime, {seq_len, total}, attn_scores->dtype());
-    infinilm::execution::submit<infini::ops::Fill>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Fill::DefaultConfig(device_type), mask,
-        -std::numeric_limits<double>::infinity(), mask);
-    infinilm::execution::submit<infini::ops::Triu>(
-        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-        infini::ops::Triu::DefaultConfig(device_type), mask,
-        static_cast<int64_t>(total) - static_cast<int64_t>(seq_len) + 1, mask);
-    if (is_sliding_) {
-        if (sliding_window_ == 0) {
-            throw std::invalid_argument("gemma4_unified sliding layer requires sliding_window > 0");
-        }
-        // HF sliding_window_overlay: visible iff kv_idx > q_idx -
-        // sliding_window. Mask the positions with j - i <= past - window
-        // (Tril keeps j - i <= d).
-        auto lower = Tensor::empty(runtime, {seq_len, total}, attn_scores->dtype());
-        infinilm::execution::submit<infini::ops::Fill>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Fill::DefaultConfig(device_type), lower,
-            -std::numeric_limits<double>::infinity(), lower);
-        infinilm::execution::submit<infini::ops::Tril>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Tril::DefaultConfig(device_type), lower,
-            static_cast<int64_t>(past) - static_cast<int64_t>(sliding_window_), lower);
-        infinilm::execution::submit<infini::ops::Add>(
-            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
-            infini::ops::Add::DefaultConfig(device_type), mask, lower, mask);
-    }
-    const auto &visual_ranges = forward_context.mm_metadata.visual_token_ranges;
-    if (visual_ranges.has_value() && !visual_ranges->empty()) {
-        // Vision-block bidirectional mask (the HF blockwise_overlay
-        // equivalent): zero the whole block (bidirectional visibility); it
-        // overrides the sliding window (block attention takes precedence over
-        // the window in HF). Requires past==0 (one-shot prompt prefill).
-        if (past != 0) {
-            throw std::invalid_argument(
-                "gemma4_unified vision prefill requires an empty KV cache (past == 0)");
-        }
-        if (visual_ranges->size() % 2 != 0) {
-            throw std::invalid_argument(
-                "gemma4_unified visual_token_ranges must be [start, end) pairs");
-        }
-        for (size_t i = 0; i + 1 < visual_ranges->size(); i += 2) {
-            const size_t start = (*visual_ranges)[i];
-            const size_t end = (*visual_ranges)[i + 1];
-            if (end < start || end > seq_len) {
-                throw std::invalid_argument(
-                    "gemma4_unified visual_token_ranges lie outside the query sequence");
-            }
-            zero_vision_block(runtime, mask, start, end - start);
-        }
-    }
     infinilm::execution::submit<infini::ops::Add>(
         runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
         infini::ops::Add::DefaultConfig(device_type), attn_scores, mask, attn_scores);

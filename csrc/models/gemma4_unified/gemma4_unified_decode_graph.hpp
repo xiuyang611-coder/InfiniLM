@@ -48,4 +48,22 @@ inline bool decode_graph_device_supported(infinilm::runtime::Device::Type dev) {
         || dev == infinilm::runtime::Device::Type::kNvidia;
 }
 
+// Per-thread active prefill cache shared strictly inside the gemma4_unified
+// model directory (zero changes to public ForwardContext). Reuses additive
+// attention masks across all 48 layers of a single prefill forward.
+struct ActivePrefillState {
+    infinilm::runtime::Tensor slide_mask;
+    infinilm::runtime::Tensor global_mask;
+    size_t slide_mask_seq{0};
+    size_t slide_mask_total{0};
+    size_t slide_mask_past{0};
+    size_t global_mask_seq{0};
+    size_t global_mask_total{0};
+};
+
+inline ActivePrefillState *&current_prefill_state() {
+    thread_local ActivePrefillState *ptr = nullptr;
+    return ptr;
+}
+
 } // namespace infinilm::models::gemma4_unified
